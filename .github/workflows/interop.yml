@@ -34,7 +34,7 @@ env:
   CLIENTS: ${{ github.event_name != 'workflow_dispatch' && 'openssl-3.5,openssl-master,ngtcp2' || inputs.clients }}
   TESTS: ${{ github.event_name == 'push' && 'H,3' || inputs.tests }}
   SERVER: ${{ inputs.server || 'brevent' }}
-  WIRESHARK_VERSION: "4.6.9"
+  WIRESHARK_VERSION: "4.6.10"
 
 jobs:
   resolve:

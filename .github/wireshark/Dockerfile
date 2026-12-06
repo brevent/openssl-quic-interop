@@ -4,7 +4,7 @@ ARG WIRESHARK_VERSION
 
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        ca-certificates curl xz-utils patch
+        ca-certificates curl xz-utils git
 
 RUN curl -fsSL "https://www.wireshark.org/download/src/all-versions/wireshark-$WIRESHARK_VERSION.tar.xz" | tar xJ
 
@@ -12,7 +12,7 @@ WORKDIR /wireshark-$WIRESHARK_VERSION
 
 COPY *.patch /patches/
 
-RUN for p in /patches/*.patch; do patch -p1 < "$p"; done
+RUN for p in /patches/*.patch; do git apply -C1 --exclude="test/*" --stat --apply < "$p"; done
 
 RUN ln -s packaging/debian && \
     DEBIAN_FRONTEND=noninteractive apt-get build-dep -y --no-install-recommends ./

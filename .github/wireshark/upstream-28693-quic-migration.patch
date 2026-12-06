@@ -1,0 +1,338 @@
+From 7f20b9b81078d759a6de84459f7c1224f0dbb746 Mon Sep 17 00:00:00 2001
+From: Eugene Sukhodolin <eugene@sukhodolin.com>
+Date: Sat, 5 Dec 2026 18:57:39 -0800
+Subject: [PATCH] QUIC: Attach a migrated connection on a full-length DCID
+
+After a migration, Wireshark did not decrypt server packets on the new
+path. This occurred with a 20 byte server Connection ID and a
+zero-length client Connection ID. Wireshark showed these packets as
+"Unknown QUIC connection".
+
+For a short header packet, quic_connection_find() first looked up the
+DCID at the maximum length of 20 bytes. The function attached the
+connection to the new 5-tuple conversation only when that lookup failed
+and a shorter DCID matched. With a 20 byte server Connection ID, the
+first lookup matched the client packet on the new path. The function
+therefore did not attach the connection. The server packets on that
+path have a zero-length DCID, and only the conversation can identify
+them.
+
+The change attaches each found connection to the 5-tuple conversation
+for every short header packet, also at full DCID length.
+
+Fixes #21767
+
+Assisted-by: Claude
+---
+ epan/dissectors/packet-quic.c                 |  38 +++++----
+ .../quic_decrypt/mkquic_migration.py          |  80 ++++++++++++++++++
+ .../quic_migration_zero_length_cid.pcapng.gz  | Bin 0 -> 6293 bytes
+ test/suite_dissection.py                      |  18 ++++
+ 4 files changed, 119 insertions(+), 17 deletions(-)
+ create mode 100755 test/captures/generators/quic_decrypt/mkquic_migration.py
+ create mode 100644 test/captures/quic_migration_zero_length_cid.pcapng.gz
+
+diff --git a/epan/dissectors/packet-quic.c b/epan/dissectors/packet-quic.c
+index 01ddc945d4a..339adc4d29b 100644
+--- a/epan/dissectors/packet-quic.c
++++ b/epan/dissectors/packet-quic.c
+@@ -1353,23 +1353,27 @@ quic_connection_find(packet_info *pinfo, uint8_t long_packet_type,
+             // No match found, truncate DCID (not really needed, but this
+             // ensures that debug prints clearly show that DCID is invalid).
+             dcid->len = 0;
+-        } else if (quic_connection_from_conv(pinfo) == NULL) {
+-            // Connection information might not be attached to the 5-tuple
+-            // conversation, because of connection migration.
+-            conversation_t *conv = find_conversation(pinfo->num, &pinfo->src, &pinfo->dst, conversation_pt_to_conversation_type(pinfo->ptype), pinfo->srcport, pinfo->destport, 0);
+-            if (conv) {
+-                // attach the connection information to the conversation.
+-                conversation_add_proto_data(conv, proto_quic, conn);
+-                // Found this connection, but (especially if 0 length DCIDs
+-                // are used for the client) we need to add the server endpoint
+-                // to the list seen.
+-                // XXX - RFC 9000 Section 9 appears to say that the client can
+-                // migrate its own address freely, but should only migrate to
+-                // a server address given in the preferred_address transport
+-                // parameter in the TLS handshake. Should there be an expert
+-                // info if this is an unknown address? (#20165)
+-                quic_connection_add_server_endpoint(pinfo, conn);
+-            }
++        }
++    }
++
++    if (!is_long_packet && conn && quic_connection_from_conv(pinfo) == NULL) {
++        // Connection information might not be attached to the 5-tuple
++        // conversation, because of connection migration. This also applies
++        // when the DCID matched at its full length above, as it does for a
++        // 20 byte Connection ID.
++        conversation_t *conv = find_conversation(pinfo->num, &pinfo->src, &pinfo->dst, conversation_pt_to_conversation_type(pinfo->ptype), pinfo->srcport, pinfo->destport, 0);
++        if (conv) {
++            // attach the connection information to the conversation.
++            conversation_add_proto_data(conv, proto_quic, conn);
++            // Found this connection, but (especially if 0 length DCIDs
++            // are used for the client) we need to add the server endpoint
++            // to the list seen.
++            // XXX - RFC 9000 Section 9 appears to say that the client can
++            // migrate its own address freely, but should only migrate to
++            // a server address given in the preferred_address transport
++            // parameter in the TLS handshake. Should there be an expert
++            // info if this is an unknown address? (#20165)
++            quic_connection_add_server_endpoint(pinfo, conn);
+         }
+     }
+     return conn;
+diff --git a/test/captures/generators/quic_decrypt/mkquic_migration.py b/test/captures/generators/quic_decrypt/mkquic_migration.py
+new file mode 100755
+index 00000000000..527d0ee9dbe
+--- /dev/null
++++ b/test/captures/generators/quic_decrypt/mkquic_migration.py
+@@ -0,0 +1,80 @@
++#!/usr/bin/env python3
++# Generates test/captures/quic_migration_zero_length_cid.pcapng.gz
++#
++# Wireshark - Network traffic analyzer
++# By Gerald Combs <gerald@wireshark.org>
++# Copyright 1998 Gerald Combs
++#
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""Generate a capture of one QUIC connection that migrates to a new client
++port (needs the aioquic package, see qsim.py).
++
++The client uses a zero-length Connection ID and the server a 20 byte
++Connection ID, so the DCID of a client short header packet has the maximum
++length and the server packets on the new path have no DCID (issue 21767).
++After the migration the server sends PATH_CHALLENGE to the new client port.
++The key log is stored in the pcapng file in a Decryption Secrets Block.
++Addresses are 127.0.0.1; the server UDP port is 4420, which is not assigned
++to DTLS or QUIC, so the QUIC heuristic finds the connection.
++
++The keys differ on every run; the frames and their dissection do not.
++
++Usage: mkquic_migration.py [outdir]
++"""
++import gzip
++import os
++import sys
++
++here = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, os.path.join(here, '..', 'shared'))
++sys.path.insert(0, here)
++from aioquic.quic.connection import QuicConnection
++from capgen import pcap_with_secrets
++from qsim import Pair, Sim
++
++ALPN = ['quic-test']
++
++
++class ZeroCidConnection(QuicConnection):
++    """An endpoint with a zero-length Connection ID can issue no other
++    Connection ID, so it sends no NEW_CONNECTION_ID frame (RFC 9000,
++    Section 5.1.1). aioquic does not check this."""
++
++    def _replenish_connection_ids(self):
++        if self._configuration.connection_id_length:
++            super()._replenish_connection_ids()
++
++
++def main(out):
++    name = 'quic_migration_zero_length_cid'
++    keys = os.path.join(out, name + '.keys')
++    pcap = os.path.join(out, name + '.pcap')
++    pcapng = os.path.join(out, name + '.pcapng')
++    sim = Sim(keys)
++    caddr, saddr = ('127.0.0.1', 52420), ('127.0.0.1', 4420)
++    p = Pair(sim, sim.ccfg(ALPN, connection_id_length=0),
++             sim.scfg(ALPN, connection_id_length=20), caddr, saddr, cls=ZeroCidConnection)
++    p.pump(timers=True)
++    cl = p.client
++    sid = cl.get_next_available_stream_id()
++    cl.send_stream_data(sid, b'before migration')
++    p.pump(timers=True)
++    # The client moves to a new port.
++    p.caddr = ('127.0.0.1', caddr[1] + 1000)
++    cl.send_stream_data(sid, b' after migration', end_stream=True)
++    p.pump(timers=True)
++    cl.close()
++    p.pump()
++    sim.write_pcap(pcap)
++    sim.keylog.close()
++    pcap_with_secrets(pcap, keys, pcapng)
++    with open(pcapng, 'rb') as f:
++        data = f.read()
++    with open(pcapng + '.gz', 'wb') as f:
++        f.write(gzip.compress(data, 9, mtime=0))
++    for fn in (pcap, keys, pcapng):
++        os.unlink(fn)
++
++
++if __name__ == '__main__':
++    main(sys.argv[1] if len(sys.argv) > 1 else '.')
+diff --git a/test/captures/quic_migration_zero_length_cid.pcapng.gz b/test/captures/quic_migration_zero_length_cid.pcapng.gz
+new file mode 100644
+index 0000000000000000000000000000000000000000..71806ec92a7c2ad96c1cc0ce158a7b2213bc4018
+GIT binary patch
+literal 6293
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/test/suite_dissection.py b/test/suite_dissection.py
+index c3bcb487ceb..0a5a3b91a06 100644
+--- a/test/suite_dissection.py
++++ b/test/suite_dissection.py
+@@ -3674,6 +3674,24 @@ class TestDissectQuic:
+         assert not grep_output(stdout, 'Warns')
+         assert not grep_output(stdout, 'Errors')
+ 
++    def test_quic_migration_zero_length_cid(self, cmd_tshark, capture_file, test_env):
++        '''quic_migration_zero_length_cid.pcapng.gz (aioquic over 127.0.0.1,
++        the TLS secrets are in the capture): the client has a zero-length
++        Connection ID and the server a 20 byte one. After the client moves
++        to a new port, the server packets to that port are found and
++        decrypted, the first one with PATH_CHALLENGE, in one and two
++        passes (#21767).'''
++        for passes in ((), ('-2',)):
++            stdout = subprocess.check_output((cmd_tshark, *passes,
++                    '-r', capture_file('quic_migration_zero_length_cid.pcapng.gz'),
++                    '-Y', 'udp.dstport == 53420',
++                    '-Tfields', '-equic.frame_type', '-e_ws.expert.message',
++                ), encoding='utf-8', env=test_env)
++            rows = [line.split('\t') for line in stdout.splitlines()]
++            assert len(rows) == 2
++            assert rows[0][0].split(',')[0] == '0x000000000000001a'
++            assert all(r[0] and not r[1] for r in rows)
++
+     def test_quic_limits_and_passes(self, cmd_tshark, capture_file, test_env):
+         '''quic_limits.pcap.gz: eight client ports, one scenario each, with
+         Initials protected by the public Initial keys. CRYPTO frames with a
+-- 
+GitLab
+
